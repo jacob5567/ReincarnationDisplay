@@ -7,7 +7,8 @@ namespace ReincarnationDisplay
 {
     // Mirrors CursedBookSacrificeZone.IsValidForPlayer without calling it. The game's version goes through
     // GetNextScene, which is server-only and, on the host, draws from Run.nextStageRng, so calling it from
-    // here would change which stage the run picks. Everything below only reads state.
+    // here would change which stage the run picks. The same goes for DLC4TrialSelector.GetRandomTrialSceneServer,
+    // which draws a random trial. Everything below only reads state.
     internal static class ZoneScanner
     {
         private const int ChampRushPageRequirement = 3;
@@ -21,6 +22,9 @@ namespace ReincarnationDisplay
         private static Run rerollCandidatesRun;
 
         private static readonly List<SceneDef> sceneBuffer = new List<SceneDef>();
+        private static readonly WeightedSelection<SceneDef> candidateSelection = new WeightedSelection<SceneDef>();
+        // Cached so the per-frame scan doesn't allocate a delegate each time.
+        private static readonly System.Func<SceneDef, bool> CanPickStagePredicate = CanPickStagePredicateImpl;
 
         public static PageState GetPageState(CharacterBody body)
         {
@@ -236,6 +240,14 @@ namespace ReincarnationDisplay
             if (!zone.useExplicitSceneInstead)
             {
                 GetCollectionCandidates(zone, sceneBuffer);
+                // Trial zones (e.g. Sunken Hamlet) pick a random Winnowing trial. Only the host knows which trials
+                // are left, so only it may name a lone one; a client always gets the generic line.
+                if (IsTrialCollection(zone))
+                {
+                    return sceneBuffer.Count == 1 && NetworkServer.active
+                        ? "Destination: " + SceneName(sceneBuffer[0])
+                        : "Enters a random Winnowing trial";
+                }
                 if (sceneBuffer.Count == 1)
                 {
                     return "Destination: " + SceneName(sceneBuffer[0]);
@@ -244,12 +256,17 @@ namespace ReincarnationDisplay
                 {
                     return "Continues to the next stage";
                 }
-                // Trial zones (e.g. Sunken Hamlet) pick a random Winnowing trial from DLC4TrialCollection; don't say which.
-                return zone.sceneCollection && zone.sceneCollection.name.Contains("Trial")
-                    ? "Enters a random Winnowing trial"
-                    : "Continues to a random stage";
+                return "Continues to a random stage";
             }
             return zone.explicitScene ? "Destination: " + SceneName(zone.explicitScene) : "Unknown destination";
+        }
+
+        private static bool IsTrialCollection(CursedBookSacrificeZone zone)
+        {
+            BaseSceneCollection collection = zone.sceneTierCollection
+                ? zone.sceneTierCollection.GetSceneCollection(Run.instance.stageClearCountInCurrentLoop + 1)
+                : zone.sceneCollection;
+            return collection is TrialSceneCollection;
         }
 
         // Scenes with the current scene's stage order, other than the current scene (GetNextScene's reroll filter).
@@ -279,11 +296,12 @@ namespace ReincarnationDisplay
         }
 
         // The entries GetNextScene's weighted pick could land on, including the looped-variant swap.
+        // AddToWeightedSelection only reads. The fallback scene for a rejected entry is added by the collection itself.
         internal static void GetCollectionCandidates(CursedBookSacrificeZone zone, List<SceneDef> results)
         {
             results.Clear();
             Run run = Run.instance;
-            SceneCollection collection = zone.sceneTierCollection
+            BaseSceneCollection collection = zone.sceneTierCollection
                 ? zone.sceneTierCollection.GetSceneCollection(run.stageClearCountInCurrentLoop + 1)
                 : zone.sceneCollection;
             if (!collection)
@@ -291,20 +309,31 @@ namespace ReincarnationDisplay
                 return;
             }
 
-            foreach (SceneCollection.SceneEntry entry in collection.sceneEntries)
+            candidateSelection.Clear();
+            if (collection is TrialSceneCollection && !NetworkServer.active)
             {
-                SceneDef def = entry.sceneDef;
+                // DLC4TrialSelector fills its _trialSelection only on the host, so a client's TrialSceneCollection is
+                // empty. Rebuild from the full trial list instead. Its eligibility check (required expansion) uses
+                // synced data, but a client can't know which trials the host has exhausted, so this over-approximates.
+                DLC4ProgressionController progression = DLC4ProgressionController.instance;
+                DLC4TrialSelector selector = progression ? progression.trialSelector : null;
+                if (!selector || !selector.trialsSceneCollection)
+                {
+                    return;
+                }
+                selector.trialsSceneCollection.AddToWeightedSelection(candidateSelection, CanPickStagePredicate);
+            }
+            else
+            {
+                collection.AddToWeightedSelection(candidateSelection, CanPickStagePredicate);
+            }
+
+            for (int i = 0; i < candidateSelection.Count; i++)
+            {
+                SceneDef def = candidateSelection.GetChoice(i).value;
                 if (!def)
                 {
                     continue;
-                }
-                if (!CanPickStage(def))
-                {
-                    def = entry.fallbackSceneDef;
-                    if (!def)
-                    {
-                        continue;
-                    }
                 }
                 if (def.loopedSceneDef && run.loopClearCount > 0)
                 {
@@ -315,6 +344,11 @@ namespace ReincarnationDisplay
                     results.Add(def);
                 }
             }
+        }
+
+        private static bool CanPickStagePredicateImpl(SceneDef def)
+        {
+            return CanPickStage(def);
         }
 
         private static bool CanPickStage(SceneDef def)
