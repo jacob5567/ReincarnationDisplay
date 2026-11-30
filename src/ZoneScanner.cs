@@ -18,6 +18,7 @@ namespace ReincarnationDisplay
 
         private static readonly List<SceneDef> rerollCandidates = new List<SceneDef>();
         private static SceneDef rerollCandidatesScene;
+        private static CursedBookSacrificeZone rerollCandidatesZone;
         // Enabled expansions can differ between runs.
         private static Run rerollCandidatesRun;
 
@@ -25,6 +26,8 @@ namespace ReincarnationDisplay
         private static readonly WeightedSelection<SceneDef> candidateSelection = new WeightedSelection<SceneDef>();
         // Cached so the per-frame scan doesn't allocate a delegate each time.
         private static readonly System.Func<SceneDef, bool> CanPickStagePredicate = CanPickStagePredicateImpl;
+        // The zone whose destinationSceneRequirements the cached predicate checks; set by GetCollectionCandidates.
+        private static CursedBookSacrificeZone predicateZone;
 
         public static PageState GetPageState(CharacterBody body)
         {
@@ -134,7 +137,7 @@ namespace ReincarnationDisplay
         {
             if (zone.useRerollSceneInstead)
             {
-                return GetRerollCandidates().Count > 0;
+                return GetRerollCandidates(zone).Count > 0;
             }
             if (zone.useNextSceneInstead)
             {
@@ -146,7 +149,7 @@ namespace ReincarnationDisplay
                 GetCollectionCandidates(zone, sceneBuffer);
                 return sceneBuffer.Count > 0;
             }
-            return zone.explicitScene && CanPickStage(zone.explicitScene);
+            return zone.explicitScene && CanPickStage(zone, zone.explicitScene);
         }
 
         private static ZoneInfo Describe(CursedBookSacrificeZone zone)
@@ -270,16 +273,17 @@ namespace ReincarnationDisplay
         }
 
         // Scenes with the current scene's stage order, other than the current scene (GetNextScene's reroll filter).
-        private static List<SceneDef> GetRerollCandidates()
+        private static List<SceneDef> GetRerollCandidates(CursedBookSacrificeZone zone)
         {
             SceneDef current = SceneCatalog.mostRecentSceneDef;
-            if (current == rerollCandidatesScene && Run.instance == rerollCandidatesRun)
+            if (current == rerollCandidatesScene && zone == rerollCandidatesZone && Run.instance == rerollCandidatesRun)
             {
                 return rerollCandidates;
             }
 
             rerollCandidates.Clear();
             rerollCandidatesScene = current;
+            rerollCandidatesZone = zone;
             rerollCandidatesRun = Run.instance;
             if (!current)
             {
@@ -287,7 +291,7 @@ namespace ReincarnationDisplay
             }
             foreach (SceneDef def in SceneCatalog.allSceneDefs)
             {
-                if (def && def != current && def.stageOrder == current.stageOrder && CanPickStage(def))
+                if (def && def != current && def.stageOrder == current.stageOrder && CanPickStage(zone, def))
                 {
                     rerollCandidates.Add(def);
                 }
@@ -310,6 +314,7 @@ namespace ReincarnationDisplay
             }
 
             candidateSelection.Clear();
+            predicateZone = zone;
             if (collection is TrialSceneCollection && !NetworkServer.active)
             {
                 // DLC4TrialSelector fills its _trialSelection only on the host, so a client's TrialSceneCollection is
@@ -348,12 +353,33 @@ namespace ReincarnationDisplay
 
         private static bool CanPickStagePredicateImpl(SceneDef def)
         {
-            return CanPickStage(def);
+            return CanPickStage(predicateZone, def);
         }
 
-        private static bool CanPickStage(SceneDef def)
+        // Mirrors CursedBookSacrificeZone.CanPickStage: the expansion check plus the zone's destination requirements
+        // (e.g. a scene that is blocked until some condition holds).
+        private static bool CanPickStage(CursedBookSacrificeZone zone, SceneDef def)
         {
-            return !def.requiredExpansion || Run.instance.IsExpansionEnabled(def.requiredExpansion);
+            if (def.requiredExpansion && !Run.instance.IsExpansionEnabled(def.requiredExpansion))
+            {
+                return false;
+            }
+            CursedBookSacrificeZone.SceneRequirement[] requirements = zone ? zone.destinationSceneRequirements : null;
+            // PassesRequirements reads Run.GetEventFlag, which is [Server]: on a client it warns "called on client" and
+            // returns false. Event flags aren't synced, so a client can't check them and treats the scene as allowed.
+            // The only requirement in 1.5.1 is on the reroll zone (Conduit Canyon once per run), which never names a stage.
+            if (requirements == null || !NetworkServer.active)
+            {
+                return true;
+            }
+            for (int i = 0; i < requirements.Length; i++)
+            {
+                if ((object)requirements[i].scene == def && !requirements[i].PassesRequirements())
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         internal static string SceneName(SceneDef def)
