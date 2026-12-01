@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+- Updated for Risk of Rain 2 1.5.1, which changed how sacrifice zones list their destinations.
+- When you're the host and only one Winnowing trial is left, a zone that leads to a trial names it instead of saying "Enters a random Winnowing trial".
+
 ## 1.2.0
 - Works with [RiskUI](https://thunderstore.io/package/Bubbet/RiskUI/). With RiskUI installed and enabled, the zone panel uses RiskUI's font and moves up so it doesn't cover the interact prompt, which RiskUI places beside the N'tormat.
 - The icon is now blue, to match the zone rings and panel.
